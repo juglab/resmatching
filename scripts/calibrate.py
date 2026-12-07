@@ -46,7 +46,7 @@ def _load_split(
         with TiffFile(result_file) as tif:
             image = tif.asarray()
         samples = image[:n_samples, -1]  # (n_samples, H, W) — last ODE step
-
+        samples = normalize(samples, subset, channel=0) 
         # GT: channel 0 of the original tif, normalized
         raw = imread(data_path / result_file.name).astype("float32")
         gt = normalize(raw[0:1], subset, channel=0).squeeze(0)  # (H, W)

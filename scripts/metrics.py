@@ -55,16 +55,16 @@ def _download_paper_result_samples(
     paper_results_dir: Optional[Path],
 ) -> Path:
     output_dir = paper_results_dir or data_dir / subset / "paper_result_samples"
-    test_dir = output_dir / "test_result_samples"
-    val_dir = output_dir / "val_result_samples"
-
-    if _has_tifs(test_dir) and _has_tifs(val_dir):
-        typer.echo(f"Using cached paper result samples: {output_dir}")
-        return output_dir
-
-    output_dir.mkdir(parents=True, exist_ok=True)
     zenodo_subset = PAPER_RESULTS_SUBSET_NAMES.get(subset, subset)
     filename = f"{zenodo_subset}_test_val_result_samples.zip"
+    candidate_roots = (output_dir, output_dir / Path(filename).stem)
+
+    for root in candidate_roots:
+        if all(_has_tifs(root / f"{split}_result_samples") for split in SPLITS):
+            typer.echo(f"Using cached paper result samples: {root}")
+            return root
+
+    output_dir.mkdir(parents=True, exist_ok=True)
     typer.echo(f"Downloading paper result samples from Zenodo ({filename})...")
     archive_path = pooch.retrieve(
         url=PAPER_RESULTS_URL.format(zenodo_subset=zenodo_subset),
@@ -78,19 +78,17 @@ def _download_paper_result_samples(
     with zipfile.ZipFile(archive_path, "r") as zip_file:
         _safe_extract(zip_file, output_dir)
 
-    missing = [
-        folder.name
-        for folder in (test_dir, val_dir)
-        if not _has_tifs(folder)
-    ]
-    if missing:
-        typer.echo(
-            f"Error: downloaded archive did not create expected folder(s): {missing}",
-            err=True,
-        )
-        raise typer.Exit(1)
+    for root in candidate_roots:
+        if all(_has_tifs(root / f"{split}_result_samples") for split in SPLITS):
+            return root
 
-    return output_dir
+    typer.echo(
+        "Error: downloaded archive did not contain both test_result_samples/ "
+        "and val_result_samples/ with .tif files. Checked: "
+        + ", ".join(str(root) for root in candidate_roots),
+        err=True,
+    )
+    raise typer.Exit(1)
 
 
 def _prediction_samples_from_stack(

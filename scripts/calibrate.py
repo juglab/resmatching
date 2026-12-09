@@ -2,6 +2,7 @@
 
 Usage:
     uv run python scripts/calibrate.py ccp --results-dir data/ccp
+    uv run python scripts/calibrate.py er --paper-result
     uv run python scripts/calibrate.py mt --results-dir data/mt --output calibration.pdf
 """
 
@@ -30,23 +31,34 @@ def _load_split(
     folder: str,
     n_samples: int,
     device: torch.device,
+    paper_result: bool = False,
 ):
     """Load predictions and GT for one split (val or test).
 
     Returns pred (N, H, W, 1), std (N, H, W, 1), target (N, H, W, 1).
     """
-    results_path = results_dir / f"{folder}_results"
+    suffix = "result_samples" if paper_result else "results"
+    results_path = results_dir / f"{folder}_{suffix}"
     data_path = data_dir / folder
 
     image_files = sorted(f for f in results_path.iterdir() if f.suffix == ".tif")
+    if not image_files:
+        raise ValueError(f"No .tif files found in {results_path}")
 
     pred_list, std_list, target_list = [], [], []
     for result_file in tqdm(image_files, desc=folder, leave=False):
-        # Predictions: shape (n_samples, num_steps, H, W)
+        # Paper stacks contain final samples; inference stacks also have ODE steps.
         with TiffFile(result_file) as tif:
             image = tif.asarray()
-        samples = image[:n_samples, -1]  # (n_samples, H, W) — last ODE step
-        samples = normalize(samples, subset, channel=0) 
+        if image.ndim not in (3, 4) or image.shape[0] < n_samples:
+            raise ValueError(
+                f"{result_file}: expected at least {n_samples} samples in a "
+                f"(samples, H, W) or (samples, steps, H, W) stack; got {image.shape}"
+            )
+        samples = image[:n_samples]
+        if samples.ndim == 4:
+            samples = samples[:, -1]
+        samples = normalize(samples.astype("float32"), subset, channel=0)
         # GT: channel 0 of the original tif, normalized
         raw = imread(data_path / result_file.name).astype("float32")
         gt = normalize(raw[0:1], subset, channel=0).squeeze(0)  # (H, W)
@@ -73,11 +85,11 @@ def calibrate(
         str, typer.Argument(help=f"Dataset subset. One of: {SUBSETS}")
     ],
     results_dir: Annotated[
-        Path,
+        Optional[Path],
         typer.Option(
-            help="Directory containing val_results/ and test_results/ from infer.py."
+            help="Results root. Defaults to <data_dir>/<subset>, or its paper_result_samples directory with --paper-result."
         ),
-    ],
+    ] = None,
     data_dir: Annotated[
         Path, typer.Option(help="Root data directory containing subset folders.")
     ] = Path("data"),
@@ -93,25 +105,53 @@ def calibrate(
     num_bins: Annotated[
         int, typer.Option(help="Number of bins for calibration stats.")
     ] = 50,
+    paper_result: Annotated[
+        bool,
+        typer.Option(
+            "--paper-result", "--paper-results",
+            help="Calibrate saved paper stacks in val_result_samples/ and test_result_samples/.",
+        ),
+    ] = False,
 ):
     if subset not in SUBSETS:
         typer.echo(f"Error: subset must be one of {SUBSETS}", err=True)
         raise typer.Exit(1)
 
-    if output is None:
-        output = results_dir / "calibration.pdf"
+    if n_samples < 2:
+        raise typer.BadParameter("must be at least 2 for standard deviation", param_hint="--n-samples")
+    if num_bins < 2:
+        raise typer.BadParameter("must be at least 2", param_hint="--num-bins")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     subset_dir = data_dir / subset
+    if results_dir is None:
+        results_dir = subset_dir / "paper_result_samples" if paper_result else subset_dir
+    if paper_result:
+        archive_subset = "mtNoisy" if subset == "mt_noisy" else subset
+        candidates = (results_dir, results_dir / f"{archive_subset}_test_val_result_samples")
+        results_dir = next(
+            (root for root in candidates if all(
+                (root / f"{split}_result_samples").is_dir() for split in ("val", "test")
+            )), results_dir
+        )
+    suffix = "result_samples" if paper_result else "results"
+    for split in ("val", "test"):
+        for path in (results_dir / f"{split}_{suffix}", subset_dir / split):
+            if not path.is_dir():
+                typer.echo(f"Error: directory not found: {path}", err=True)
+                raise typer.Exit(1)
+    if output is None:
+        output = results_dir / "calibration.pdf"
+    typer.echo(f"Using results: {results_dir}")
 
     typer.echo("Loading val split...")
     pred_val, std_val, target_val = _load_split(
-        results_dir, subset_dir, subset, "val", n_samples, device
+        results_dir, subset_dir, subset, "val", n_samples, device, paper_result
     )
 
     typer.echo("Loading test split...")
     pred_test, std_test, target_test = _load_split(
-        results_dir, subset_dir, subset, "test", n_samples, device
+        results_dir, subset_dir, subset, "test", n_samples, device, paper_result
     )
 
     # Fit calibration factors on val

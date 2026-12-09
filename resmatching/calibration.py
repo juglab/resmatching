@@ -138,6 +138,7 @@ def plot_calibration(
     """Plot binned RMSE vs RMV calibration curve for a single method."""
     color_map = {
         "ResMatching": "#1f77b4",
+        "ResMatching (scaled)": "#e377c2",
         "SIFM": "#2ca02c",
         "LVAE": "#d62728",
     }
@@ -157,7 +158,14 @@ def plot_calibration(
     if show_identity:
         ax.plot([rmv.min(), rmv.max()], [rmv.min(), rmv.max()], "k--", label=r"$y=x$")
 
-    ax.set_xlabel("RMV", fontsize=16, fontweight="bold")
+    if show_identity:
+        ax.set_xlabel(
+            f"RMV\nScaling factor (α) = {scaling_factor:.4f}    Offset (β) = {offset:.4f}",
+            fontsize=16,
+            fontweight="bold",
+        )
+    elif not ax.get_xlabel():
+        ax.set_xlabel("RMV", fontsize=16, fontweight="bold")
     ax.set_ylabel("RMSE", fontsize=16, fontweight="bold")
     ax.legend(loc="lower right", fontsize=13)
     ax.tick_params(axis="both", labelsize=14)

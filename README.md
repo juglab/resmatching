@@ -97,6 +97,14 @@ uv run python scripts/calibrate.py ccp --results-dir data/ccp
 
 Reads `val_results/` and `test_results/` under `data/ccp/` and saves a calibration curve to `data/ccp/calibration.pdf`.
 
+To calibrate already extracted paper samples, run:
+
+```bash
+uv run python scripts/calibrate.py er --paper-result
+```
+
+This finds `val_result_samples/` and `test_result_samples/` in `data/er/paper_result_samples/er_test_val_result_samples/` (or directly in `paper_result_samples/`) and saves `calibration.pdf` there. Ground truth comes from `data/er/val/` and `data/er/test/`. Use `--results-dir` to override the paper samples root, or `--output` to choose the PDF path. `--paper-results` is also accepted.
+
 ---
 
 ### Option B — Use pre-trained checkpoints

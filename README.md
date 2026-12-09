@@ -133,6 +133,19 @@ Checkpoints are saved to `checkpoints/<subset>/best_model.pth` by default.
 uv run python scripts/infer.py ccp --checkpoint checkpoints/ccp/best_model.pth
 ```
 
+Inference defaults to 50 samples and batches of 16 patches. It writes batches
+into a disk-backed TIFF instead of holding all sample trajectories in RAM.
+The TIFF still contains all time steps, so allow sufficient disk space
+(`50 × 20 × height × width × 4` bytes per image with the defaults).
+If GPU memory is limited, lower `--max-batch-size` further.
+
+For ER test inference followed by evaluation:
+
+```bash
+uv run python scripts/infer.py er --checkpoint checkpoints/er/best_model.pth --folders test --max-batch-size 8 \
+  && uv run python scripts/metrics.py er
+```
+
 **Step 4. Compute metrics**
 
 ```bash

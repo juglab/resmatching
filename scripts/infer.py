@@ -1,17 +1,18 @@
 import os
 import warnings
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Optional
 
 import numpy as np
 import torch
-from tifffile import imread, imwrite
+from tifffile import imread, memmap
 from tqdm import tqdm
 import typer
 
 from resmatching.datasets.data_norm import normalize, denormalize
 from resmatching import CCFMUNet, odeint
-from resmatching.utils import extract_patches_inner, reconstruct_image_inner
+from resmatching.utils import extract_patches_inner
 
 warnings.filterwarnings("ignore")
 
@@ -45,13 +46,18 @@ def infer(
     num_steps: Annotated[int, typer.Option(help="Number of ODE time steps.")] = 20,
     max_batch_size: Annotated[
         int, typer.Option(help="Max patches per ODE batch.")
-    ] = 256,
+    ] = 16,
     patch_size: Annotated[int, typer.Option(help="Patch size for tiling.")] = 128,
     crop_size: Annotated[int, typer.Option(help="Inner crop size per patch.")] = 64,
 ):
     if subset not in SUBSETS:
         typer.echo(f"Error: subset must be one of {SUBSETS}", err=True)
         raise typer.Exit(1)
+
+    if n_samples < 1 or num_steps < 2 or max_batch_size < 1:
+        raise typer.BadParameter("Require n-samples >= 1, num-steps >= 2, max-batch-size >= 1")
+    if crop_size < 1 or patch_size < crop_size or patch_size % crop_size:
+        raise typer.BadParameter("patch-size must be a positive multiple of crop-size")
 
     if folders is None:
         folders = ["test", "val"]
@@ -85,56 +91,61 @@ def infer(
             patches, coords = extract_patches_inner(
                 noisy_norm, patch_size=patch_size, crop_size=crop_size
             )
-            condition = torch.from_numpy(patches).to(device)
-
-            samples = []
-
-            for _ in tqdm(range(n_samples), desc="samples", leave=False):
-                image_tensor = np.zeros(
-                    (num_steps, max_batch_size, 2, patch_size, patch_size),
-                    dtype=np.float32,
-                )
-                noise = torch.randn_like(condition)
-                input_tensor = torch.cat([noise, condition], dim=1)
-                num_batches = (
-                    input_tensor.size(0) + max_batch_size - 1
-                ) // max_batch_size
-
-                with torch.no_grad():
-                    for i in range(num_batches):
-                        batch = input_tensor[
-                            i * max_batch_size : (i + 1) * max_batch_size
-                        ]
-                        traj, _ = odeint(
-                            lambda t, x: model(t, x),
-                            batch,
-                            ts,
-                            atol=1e-4,
-                            rtol=1e-4,
-                            method="euler",
-                            condition=1,
-                        )
-                        image_tensor = np.concatenate(
-                            [image_tensor, traj.cpu().numpy()], axis=1
-                        )
-
-                image_tensor = image_tensor[:, max_batch_size:]
-                samples.append(image_tensor)
-
-            samples = np.stack(samples, axis=0)
-            full = reconstruct_image_inner(
-                samples,
-                coords,
-                noisy_norm.shape,
-                patch_size=patch_size,
-                crop_size=crop_size,
+            _write_predictions(
+                model, patches, coords, noisy_norm.shape, out / image_file,
+                subset, ts, device, n_samples, max_batch_size, crop_size,
             )
 
-            prediction = denormalize(full[:, :, 0], subset, channel=0)
 
-            imwrite(
-                out / image_file, prediction, imagej=True, metadata={"axes": "TZYX"}
-            )
+@torch.no_grad()
+def _write_predictions(
+    model, patches, coords, image_shape, output_path, subset, ts, device,
+    n_samples, max_batch_size, crop_size,
+):
+    """Reconstruct one batch at a time into a disk-backed ImageJ stack."""
+    _, height, width = image_shape
+    # Keep incomplete outputs out of the metrics input directory's TIFF listing.
+    with TemporaryDirectory(prefix=".inference-", dir=output_path.parent) as tmp:
+        temporary_path = Path(tmp) / output_path.name
+        prediction = memmap(
+            temporary_path,
+            shape=(n_samples, len(ts), height, width),
+            dtype=np.float32,
+            imagej=True,
+            metadata={"axes": "TZYX"},
+        )
+        try:
+            for sample in tqdm(range(n_samples), desc="samples", leave=False):
+                for start in range(0, len(patches), max_batch_size):
+                    condition = torch.from_numpy(
+                        patches[start : start + max_batch_size]
+                    ).to(device)
+                    batch = torch.cat([torch.randn_like(condition), condition], dim=1)
+                    traj, solver_states = odeint(
+                        lambda t, x: model(t, x), batch, ts,
+                        atol=1e-4, rtol=1e-4, method="euler", condition=1,
+                    )
+                    del solver_states
+                    values = traj[:, :, 0].cpu().numpy()
+                    for index, (top, left, row, col) in enumerate(
+                        coords[start : start + max_batch_size]
+                    ):
+                        h = min(crop_size, height - row)
+                        w = min(crop_size, width - col)
+                        if h > 0 and w > 0:
+                            prediction[sample, :, row : row + h, col : col + w] = (
+                                denormalize(
+                                    values[:, index, top : top + h, left : left + w],
+                                    subset, channel=0,
+                                )
+                            )
+                    del values, traj, batch, condition
+                prediction.flush()
+        finally:
+            prediction.flush()
+            prediction._mmap.close()
+        temporary_path.replace(output_path)
+
 
 
 if __name__ == "__main__":
